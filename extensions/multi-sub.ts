@@ -65,7 +65,7 @@ import {
 	getBuiltinModels as getModels,
 } from "@earendil-works/pi-ai/providers/all";
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@earendil-works/pi-ai/oauth";
-import type { Api, Model } from "@earendil-works/pi-ai";
+import { type Api, type AssistantMessage, type Model, isRetryableAssistantError } from "@earendil-works/pi-ai";
 import {
 	Container,
 	Key,
@@ -2628,19 +2628,18 @@ function isRateLimitError(errorMessage: string): boolean {
 	return RATE_LIMIT_PATTERNS.some((p) => p.test(errorMessage));
 }
 
-const PI_RETRYABLE_STATUSES = new Set([408, 409, 429]);
+// A dead login fails every request; sideline that account like an exhausted one.
+const AUTH_FAILURE_PATTERN = /OAuth refresh failed|invalid_grant|authentication_error/i;
+
+function isFailoverError(errorMessage: string): boolean {
+	return isRateLimitError(errorMessage) || AUTH_FAILURE_PATTERN.test(errorMessage);
+}
 
 function parseHttpStatus(errorMessage: string): number | undefined {
 	const leading = errorMessage.match(/^\s*(?:Error:\s*)?(\d{3})\b/);
 	if (leading) return Number(leading[1]);
 	const field = errorMessage.match(/"status"\s*:\s*(\d{3})\b/);
 	return field ? Number(field[1]) : undefined;
-}
-
-function piWillRetryTurn(errorMessage: string): boolean {
-	const status = parseHttpStatus(errorMessage);
-	if (status === undefined) return true;
-	return status >= 500 || PI_RETRYABLE_STATUSES.has(status);
 }
 
 // ==========================================================================
@@ -2857,6 +2856,7 @@ interface RoutingTraceEntry {
 const MAX_ROUTING_TRACE_ENTRIES = 100;
 
 function summarizeTraceError(errorMessage: string): string {
+	if (AUTH_FAILURE_PATTERN.test(errorMessage)) return "auth failure";
 	const status = parseHttpStatus(errorMessage);
 	if (status !== undefined) return `HTTP ${status}`;
 	if (/usage.?limit/i.test(errorMessage)) return "usage limit";
@@ -3527,12 +3527,12 @@ class PoolManager {
 	}
 
 	/**
-	 * Handle an error: if it's a rate limit and the provider is in a pool,
+	 * Handle an error: if it's a rate limit or auth failure and the provider is in a pool,
 	 * build an ordered failover plan, switch to the first usable candidate, and retry.
 	 * Returns true if rotation happened.
 	 */
 	async handleError(
-		errorMessage: string,
+		failed: AssistantMessage,
 		currentModel: Model<Api> | undefined,
 		ctx: ExtensionContext,
 		lastUserPrompt: string | null,
@@ -3540,7 +3540,8 @@ class PoolManager {
 	): Promise<boolean> {
 		const signal = ctx.signal;
 		if (signal?.aborted || !currentModel) return false;
-		if (!isRateLimitError(errorMessage)) return false;
+		const errorMessage = failed.errorMessage ?? "";
+		if (!isFailoverError(errorMessage)) return false;
 
 		const pool = this.getPoolForProvider(currentModel.provider);
 		if (!pool) return false;
@@ -3630,15 +3631,21 @@ class PoolManager {
 			: `pool ${nextCandidate.poolName} (${pool.strategy || "round-robin"})`;
 		this.recordTrace(`selected ${nextCandidate.provider} (${nextCandidate.modelId}) via ${route}`);
 
-		if (lastUserPrompt && !piWillRetryTurn(errorMessage)) {
-			this.suppressNextStartTurn = true;
-			this.pi.sendUserMessage(lastUserPrompt, { deliverAs: "followUp" });
-			this.recordTrace("queued follow-up because pi will not retry this error");
-		} else if (piWillRetryTurn(errorMessage)) {
+		if (isRetryableAssistantError(failed)) {
 			this.retryPrompt = lastUserPrompt;
 			this.recordTrace("waiting for pi to retry the turn");
 		} else {
-			this.recordTrace("turn cannot be replayed because no prompt was captured");
+			// The failed turn's input (a user prompt or tab mail) is already in history;
+			// replaying lastUserPrompt would duplicate it or resend a stale one.
+			this.pi.sendMessage(
+				{
+					customType: "multi-pass-retry",
+					content: "The previous turn failed before the model answered; continue.",
+					display: false,
+				},
+				{ triggerTurn: true, deliverAs: "followUp" },
+			);
+			this.recordTrace("started a new turn because pi will not retry this error");
 		}
 
 		return true;
@@ -6505,7 +6512,7 @@ export default function multiSub(pi: ExtensionAPI) {
 
 		const effective = loadEffectiveConfig(ctx.cwd);
 		const rotated = await poolManager.handleError(
-			assistantMsg.errorMessage,
+			assistantMsg,
 			ctx.model,
 			ctx,
 			lastUserPrompt,
