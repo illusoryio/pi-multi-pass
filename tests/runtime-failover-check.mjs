@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import { join } from "node:path";
 import vm from "node:vm";
+import { isRetryableAssistantError } from "@earendil-works/pi-ai";
 
 function getChainEntryIssue(entry, config, modelRegistry) {
   const pool = config.pools.find((candidate) => candidate.name === entry.pool);
@@ -811,9 +812,14 @@ async function runManualRetryChecks() {
         assert.equal(idle, true, "continuation must wait until stale retry drains");
         actions.push(`prompt:${model.provider}`);
       },
+      sendMessage: (message, options) => {
+        assert.equal(message.display, false);
+        assert.equal(options.triggerTurn, true);
+        actions.push(`turn:${model.provider}`);
+      },
     };
     const sandbox = vm.createContext({
-      console, process: { env: {} }, join, AbortController, Date,
+      console, process: { env: {} }, join, AbortController, Date, isRetryableAssistantError,
       getAgentDir: () => "/fixture-agent", existsSync: () => false,
       readStoredCredential: () => { throw new Error("Unexpected credential read"); },
       fetch: () => { throw new Error("Unexpected network call"); },
@@ -887,6 +893,16 @@ async function runManualRetryChecks() {
   aborted.controller.abort();
   await aborted.error();
   assert.deepEqual(aborted.actions, [], "pre-cancelled agent_end must not switch/replay");
+
+  // INT-555: a tab-mail wake hits a 429, fails over onto an account whose OAuth
+  // login is dead, and must fail over again and run the woken turn once.
+  const auth = await fixture();
+  await auth.emit("before_agent_start", { messageType: "custom" });
+  await auth.error();
+  await auth.emit("agent_start", {});
+  await auth.error("anthropic-2", "OAuth refresh failed for anthropic-2: 400 {\"error\":\"invalid_grant\"}");
+  assert.deepEqual(auth.actions, ["set:anthropic-2", "set:anthropic-3", "turn:anthropic-3"],
+    "dead login fails over again and starts one hidden turn, never a stale prompt");
   console.log("manual retry lifecycle checks passed (real source; fake auth/registry; no providers)");
 }
 
